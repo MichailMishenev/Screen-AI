@@ -4,14 +4,37 @@
 Screen AI - Инструменты агента (скриншоты, OCR и т.д.)
 """
 
+import base64
+import os
+import subprocess
+import tempfile
 from io import BytesIO
 
 from mss import mss
 from mss.tools import to_png
 from PIL import Image
 
-
-_ocr_engine = None
+_WIN_OCR_SCRIPT = r'''
+param([string]$Path)
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Foundation,ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language,Windows.Foundation,ContentType=WindowsRuntime]
+$asTaskGeneric=([System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0]
+function Await($t,$r){ $m=$asTaskGeneric.MakeGenericMethod($r); $n=$m.Invoke($null,@($t)); $n.Wait(-1)|Out-Null; $n.Result }
+$file=Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Path)) ([Windows.Storage.StorageFile])
+$stream=Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$dec=Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bmp=Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$lang=New-Object Windows.Globalization.Language('ru')
+$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+if(-not $eng){$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()}
+$res=Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+$text = ($res.Lines | ForEach-Object { $_.Text }) -join "`n"
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text))
+'''
 
 
 def capture_image(monitor=None):
@@ -71,24 +94,65 @@ def run_ocr(image):
     """Распознает текст на изображении и возвращает его строкой.
 
     Принимает путь к файлу, bytes, numpy-массив или PIL Image.
+    Использует встроенный Windows OCR (Windows.Media.Ocr) с поддержкой русского.
     """
-    global _ocr_engine
-
+    tmp_image = None
+    tmp_script = None
     try:
-        if _ocr_engine is None:
-            from rapidocr_onnxruntime import RapidOCR
+        if isinstance(image, str):
+            image_path = os.path.abspath(image)
+        elif isinstance(image, os.PathLike):
+            image_path = os.path.abspath(os.fspath(image))
+        else:
+            if isinstance(image, Image.Image):
+                pil_image = image
+            elif isinstance(image, bytes):
+                pil_image = Image.open(BytesIO(image))
+            else:
+                import numpy as np
 
-            _ocr_engine = RapidOCR()
+                pil_image = Image.fromarray(np.asarray(image))
+            fd, tmp_image = tempfile.mkstemp(suffix=".png")
+            os.close(fd)
+            pil_image.save(tmp_image)
+            image_path = tmp_image
 
-        if isinstance(image, Image.Image):
-            import numpy as np
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".ps1", delete=False, encoding="utf-8-sig"
+        ) as script_file:
+            script_file.write(_WIN_OCR_SCRIPT)
+            tmp_script = script_file.name
 
-            image = np.array(image.convert("RGB"))
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                tmp_script,
+                image_path,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if result.returncode != 0:
+            message = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(message or "ошибка Windows OCR")
 
-        result, _ = _ocr_engine(image)
-        if not result:
+        output = result.stdout.strip()
+        if not output:
             return ""
-
-        return "\n".join(item[1] for item in result)
+        return base64.b64decode(output).decode("utf-8").strip()
     except Exception as e:
         raise RuntimeError(f"Не удалось распознать текст: {e}") from e
+    finally:
+        for path in (tmp_image, tmp_script):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass

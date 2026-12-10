@@ -20,7 +20,7 @@ Screen AI — это локальное Windows-приложение на Python
 
 \- \*\*Скриншоты:\*\* библиотека `mss` (быстрая, не грузит систему).
 
-\- \*\*OCR:\*\* `winrt-ocr-python` (использует встроенный OCR Windows) или `RapidOCR`.
+\- \*\*OCR:\*\* встроенный Windows OCR (`Windows.Media.Ocr`) через PowerShell — нативное распознавание русского текста.
 
 \- \*\*LLM:\*\* Внешний API (OpenRouter, DeepSeek, OpenAI). Взаимодействие через `requests`.
 

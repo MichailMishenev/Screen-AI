@@ -16,7 +16,6 @@ from src.ai import (
     ask_gigachat,
     available_modes,
     get_balance,
-    get_mode,
     model_label,
     set_mode,
     set_model,
@@ -65,11 +64,109 @@ DARK = dict(THEMES["Тёмная"])
 COLORS = dict(THEMES[DEFAULT_THEME])
 
 BASE_WIDTH = 250
-BASE_HEIGHT = 600
+BASE_HEIGHT = 760
 MIN_SCALE = 80
 MAX_SCALE = 120
 DEFAULT_SCALE = 100
 DEFAULT_HISTORY_LIMIT = 5
+HISTORY_STEPS = (0, 1, 3, 5, 8, 10)
+
+MODE_ICONS = {
+    "Умный анализ": "✦",
+    "Решение задачи": "✓",
+    "Перевод": "⇄",
+    "Краткий пересказ": "≡",
+}
+
+MODE_TOOLTIPS = {
+    "Умный анализ": "Умный анализ",
+    "Решение задачи": "Задача",
+    "Перевод": "Перевод",
+    "Краткий пересказ": "Пересказ",
+}
+
+
+class Tooltip:
+    """Простая всплывающая подсказка для кнопок tkinter."""
+
+    def __init__(self, widget, text, font=None, delay=450):
+        self.widget = widget
+        self.text = text
+        self.font = font
+        self.delay = delay
+        self._job = None
+        self._tip = None
+
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _cancel(self):
+        if self._job is not None:
+            try:
+                self.widget.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        try:
+            self._job = self.widget.after(self.delay, self._show)
+        except tk.TclError:
+            self._job = None
+
+    def _show(self):
+        self._job = None
+        try:
+            if not self.widget.winfo_exists():
+                return
+            if self._tip is not None and self._tip.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        try:
+            x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+            y = (
+                self.widget.winfo_rooty()
+                + self.widget.winfo_height()
+                + 6
+            )
+        except tk.TclError:
+            return
+
+        tip = tk.Toplevel(self.widget)
+        tip.overrideredirect(True)
+        tip.attributes("-topmost", True)
+        tip.configure(bg=DARK["accent"])
+
+        label = tk.Label(
+            tip,
+            text=self.text,
+            font=self.font or ("Segoe UI", 8),
+            bg=DARK["panel"],
+            fg=DARK["text"],
+            padx=8,
+            pady=4,
+        )
+        label.pack(padx=1, pady=1)
+
+        tip.update_idletasks()
+        width = tip.winfo_width()
+        screen_width = tip.winfo_screenwidth()
+        x = max(0, min(x - width // 2, screen_width - width))
+        tip.geometry(f"+{x}+{y}")
+        self._tip = tip
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
 
 
 def _ui_config_path():
@@ -113,6 +210,8 @@ def save_theme(name):
 
 class ScreenAIApp:
     VISIBLE_STRIP = 10
+    STEALTH_HOVER_EDGE = 14
+    STEALTH_ARM_DISTANCE = 90
 
     def __init__(self, root):
         self.root = root
@@ -127,6 +226,7 @@ class ScreenAIApp:
             "scale", DEFAULT_SCALE, MIN_SCALE, MAX_SCALE
         )
         self.auto_hide = bool(self.config.get("auto_hide", True))
+        self.stealth_mode = bool(self.config.get("stealth_mode", False))
 
         saved_mode = self.config.get("mode", "Умный анализ")
         if saved_mode not in available_modes():
@@ -134,8 +234,12 @@ class ScreenAIApp:
         self.mode = saved_mode
         set_mode(saved_mode)
 
-        self.chat_history_limit = self._config_int(
+        saved_history_limit = self._config_int(
             "chat_history_limit", DEFAULT_HISTORY_LIMIT, 0, 10
+        )
+        self.chat_history_limit = min(
+            HISTORY_STEPS,
+            key=lambda step: abs(step - saved_history_limit),
         )
         self.chat_history = []
 
@@ -145,18 +249,30 @@ class ScreenAIApp:
         self.chat_messages_frame = None
         self.chat_entry = None
         self.chat_send_button = None
-        self.chat_history_var = None
+        self.chat_history_buttons = {}
         self.chat_history_label = None
         self.chat_sending = False
+
+        self.mode_buttons = {}
+        self.mode_tooltips = []
+        self.main_history_buttons = {}
+        self.main_history_label = None
 
         self.panel_hidden = False
         self.interaction_lock = False
         self.animation_job = None
         self.hide_check_job = None
+        self._stealth_hover_job = None
+        self._stealth_hover_armed = False
         self.last_answer = ""
 
         self._pending_config = {}
         self._save_job = None
+
+        self._hotkey_backend = None
+        self._hotkey_handle = None
+        self._hotkey_listener = None
+        self._hotkey_thread_id = None
 
         self.theme_widgets = []
 
@@ -164,7 +280,7 @@ class ScreenAIApp:
         self.screen_height = root.winfo_screenheight()
 
         self.window_width = self._scaled(BASE_WIDTH)
-        self.window_height = self._scaled(BASE_HEIGHT)
+        self.window_height = self._max_window_height()
         self.current_x = self.screen_width - self.window_width
         self.current_y = max(0, (self.screen_height - self.window_height) // 2)
 
@@ -178,6 +294,7 @@ class ScreenAIApp:
         self._apply_geometry()
         self._build_panel()
         self._bind_window_events()
+        self._setup_hotkey()
 
         root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -198,6 +315,17 @@ class ScreenAIApp:
 
     def _scaled(self, value):
         return int(round(value * self.scale / 100))
+
+    def _max_window_height(self):
+        return min(
+            self._scaled(BASE_HEIGHT),
+            max(420, self.screen_height - 60),
+        )
+
+    def _hidden_x(self):
+        if self.stealth_mode:
+            return self.screen_width
+        return self.screen_width - self.VISIBLE_STRIP
 
     def _font_size(self, base):
         return max(7, int(round(base * self.scale / 100)))
@@ -367,6 +495,9 @@ class ScreenAIApp:
                 pass
 
         self._configure_styles()
+        if self.mode_buttons:
+            self._refresh_mode_buttons()
+        self._refresh_history_buttons()
         self._schedule_config_save({"theme": name})
 
     def apply_scale(self, value):
@@ -375,14 +506,14 @@ class ScreenAIApp:
         self._update_fonts()
 
         self.window_width = self._scaled(BASE_WIDTH)
-        self.window_height = self._scaled(BASE_HEIGHT)
+        self.window_height = self._max_window_height()
 
         docked_right = (
             self.current_x + old_width >= self.screen_width - self.VISIBLE_STRIP - 1
         )
 
         if self.panel_hidden:
-            self.current_x = self.screen_width - self.VISIBLE_STRIP
+            self.current_x = self._hidden_x()
         elif docked_right:
             self.current_x = self.screen_width - self.window_width
 
@@ -427,7 +558,7 @@ class ScreenAIApp:
             highlightthickness=0,
             anchor="w",
             padx=14,
-            pady=8,
+            pady=7,
             cursor="hand2",
         )
         button.pack(fill=tk.X, pady=2)
@@ -480,6 +611,107 @@ class ScreenAIApp:
             anchor=kwargs.pop("anchor", "w"),
             justify=kwargs.pop("justify", "left"),
             **kwargs,
+        )
+
+    def _make_history_button(self, parent, value, dark=False):
+        palette = DARK if dark else COLORS
+        return tk.Button(
+            parent,
+            text=str(value),
+            command=lambda v=value: self._set_history_limit(v),
+            font=self.font_small,
+            bg=palette["button"],
+            fg=palette["text"],
+            activebackground=palette["button_hover"],
+            activeforeground=palette["text"],
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            width=2,
+            padx=2,
+            pady=2,
+            cursor="hand2",
+        )
+
+    def _build_history_row(self, parent, dark=False):
+        palette = DARK if dark else COLORS
+        frame = tk.Frame(parent, bg=palette["bg"])
+        label = tk.Label(
+            frame,
+            text="История:",
+            font=self.font_small,
+            bg=palette["bg"],
+            fg=palette["muted"],
+            anchor="w",
+        )
+        label.pack(side=tk.LEFT)
+
+        buttons = {}
+        for value in HISTORY_STEPS:
+            button = self._make_history_button(frame, value, dark)
+            button.pack(side=tk.LEFT, padx=(2, 0))
+            buttons[value] = button
+
+        if not dark:
+            self._theme(frame, "bg")
+            self._theme(label, "muted")
+
+        return frame, buttons, label
+
+    def _refresh_history_buttons(self):
+        targets = (
+            (self.main_history_buttons, False),
+            (self.chat_history_buttons, True),
+        )
+        for buttons, dark in targets:
+            palette = DARK if dark else COLORS
+            for value, button in buttons.items():
+                selected = value == self.chat_history_limit
+                background = (
+                    palette["accent"] if selected else palette["button"]
+                )
+                active_background = (
+                    palette["accent_hover"]
+                    if selected
+                    else palette["button_hover"]
+                )
+                foreground = "#FFFFFF" if selected else palette["text"]
+                try:
+                    button.config(
+                        bg=background,
+                        fg=foreground,
+                        activebackground=active_background,
+                        activeforeground=foreground,
+                    )
+                except tk.TclError:
+                    pass
+
+        if self.main_history_label is not None:
+            try:
+                self.main_history_label.config(
+                    text=f"История ({self.chat_history_limit}):"
+                )
+            except tk.TclError:
+                pass
+        if self.chat_history_label is not None:
+            try:
+                self.chat_history_label.config(
+                    text=f"История ({self.chat_history_limit} сообщ.):"
+                )
+            except tk.TclError:
+                pass
+
+    def _set_history_limit(self, limit):
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            return
+
+        limit = min(HISTORY_STEPS, key=lambda step: abs(step - limit))
+        self.chat_history_limit = self._clamp(limit, 0, 10)
+        self._refresh_history_buttons()
+        self._schedule_config_save(
+            {"chat_history_limit": self.chat_history_limit}
         )
 
     def _make_draggable(self, window, *handles):
@@ -615,36 +847,42 @@ class ScreenAIApp:
         )
         header_separator.pack(fill=tk.X, padx=10)
 
-        mode_frame = self._theme(tk.Frame(panel, bg=COLORS["bg"]), "bg")
-        mode_frame.pack(fill=tk.X, padx=10, pady=(9, 2))
+        mode_bar = self._theme(tk.Frame(panel, bg=COLORS["bg"]), "bg")
+        mode_bar.pack(fill=tk.X, padx=10, pady=(9, 2))
 
-        mode_label = self._theme(
-            tk.Label(
-                mode_frame,
-                text="Режим работы",
-                font=self.font_small,
-                bg=COLORS["bg"],
-                fg=COLORS["muted"],
-                anchor=tk.W,
-            ),
-            "muted",
-        )
-        mode_label.pack(fill=tk.X)
+        for column, mode_name in enumerate(available_modes()):
+            mode_bar.grid_columnconfigure(column, weight=1, uniform="mode")
+            button = tk.Button(
+                mode_bar,
+                text=MODE_ICONS.get(mode_name, mode_name[:1]),
+                command=lambda name=mode_name: self._select_mode(name),
+                font=self.font_button,
+                relief=tk.FLAT,
+                bd=0,
+                highlightthickness=0,
+                padx=2,
+                pady=5,
+                cursor="hand2",
+            )
+            button.grid(
+                row=0,
+                column=column,
+                sticky="ew",
+                padx=(0 if column == 0 else 4, 0),
+            )
+            self.mode_buttons[mode_name] = button
+            self.mode_tooltips.append(
+                Tooltip(
+                    button,
+                    MODE_TOOLTIPS.get(mode_name, mode_name),
+                    font=self.font_small,
+                )
+            )
 
-        self.mode_var = tk.StringVar(value=self.mode)
-        self.mode_combo = ttk.Combobox(
-            mode_frame,
-            textvariable=self.mode_var,
-            values=available_modes(),
-            state="readonly",
-            style="ScreenAI.TCombobox",
-            font=self.font_body,
-        )
-        self.mode_combo.pack(fill=tk.X, pady=(3, 0))
-        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_selected)
+        self._refresh_mode_buttons()
 
         actions = self._theme(tk.Frame(panel, bg=COLORS["bg"]), "bg")
-        actions.pack(fill=tk.X, padx=10, pady=(8, 4))
+        actions.pack(fill=tk.X, padx=10, pady=(6, 2))
 
         self.status_label = self._theme(
             tk.Label(
@@ -739,6 +977,12 @@ class ScreenAIApp:
         answer_scrollbar.grid(row=0, column=1, sticky="ns")
         self.answer_text.config(yscrollcommand=answer_scrollbar.set)
 
+        history_row, self.main_history_buttons, self.main_history_label = (
+            self._build_history_row(panel)
+        )
+        history_row.pack(fill=tk.X, padx=10, pady=(0, 2))
+        self._refresh_history_buttons()
+
         exit_button = self._make_button(
             panel, "Выход", self.on_closing, danger=True
         )
@@ -770,15 +1014,36 @@ class ScreenAIApp:
     # Режимы и ответ
     # ------------------------------------------------------------------
 
-    def _on_mode_selected(self, _event=None):
-        name = self.mode_var.get()
+    def _select_mode(self, name):
         if name not in available_modes():
             return
 
         self.mode = name
         set_mode(name)
         self.status_label.config(text=f"Режим: {name}")
+        self._refresh_mode_buttons()
         self._schedule_config_save({"mode": name})
+
+    def _refresh_mode_buttons(self):
+        for mode_name, button in self.mode_buttons.items():
+            try:
+                if mode_name == self.mode:
+                    background = COLORS["accent"]
+                    hover = COLORS["accent_hover"]
+                    foreground = "#FFFFFF"
+                else:
+                    background = COLORS["button"]
+                    hover = COLORS["button_hover"]
+                    foreground = COLORS["text"]
+
+                button.config(
+                    bg=background,
+                    fg=foreground,
+                    activebackground=hover,
+                    activeforeground=foreground,
+                )
+            except tk.TclError:
+                pass
 
     def _set_answer(self, text):
         self.last_answer = text
@@ -798,10 +1063,18 @@ class ScreenAIApp:
         self.status_label.config(text="Анализ...")
 
         mode = self.mode
+        source_label = "Анализ области" if image is not None else "Анализ экрана"
 
-        def show_result(answer, status):
+        def show_result(answer, status, ocr_text=None, origin=source_label):
             self._set_answer(answer)
             self.status_label.config(text=status)
+
+            if ocr_text is not None and not answer.startswith("Ошибка"):
+                self._add_history_message(
+                    "user",
+                    f"{origin}\n\nРаспознанный текст:\n{ocr_text}",
+                )
+                self._add_history_message("assistant", answer)
 
         def worker():
             try:
@@ -819,7 +1092,10 @@ class ScreenAIApp:
                 answer = ask_gigachat(text, mode=mode)
                 print(answer)
                 status = "Ошибка" if answer.startswith("Ошибка") else "Готово"
-                self.root.after(0, lambda a=answer, s=status: show_result(a, s))
+                self.root.after(
+                    0,
+                    lambda a=answer, s=status, t=text: show_result(a, s, t),
+                )
             except Exception as e:
                 print(f"Ошибка анализа: {e}")
                 error_message = f"Ошибка: {e}"
@@ -1030,13 +1306,68 @@ class ScreenAIApp:
             self.root.after_cancel(self.animation_job)
             self.animation_job = None
         self.panel_hidden = True
-        self._animate_to(self.screen_width - self.VISIBLE_STRIP)
+        self._animate_to(self._hidden_x())
+        if self.stealth_mode:
+            self._start_stealth_hover_watch()
 
     def show_panel(self, _event=None):
         if not self.panel_hidden:
             return
+        self._stop_stealth_hover_watch()
         self.panel_hidden = False
         self._animate_to(self.screen_width - self.window_width)
+
+    def _start_stealth_hover_watch(self):
+        if not self.stealth_mode:
+            return
+        self._stealth_hover_armed = False
+        if self._stealth_hover_job is None:
+            self._stealth_hover_job = self.root.after(
+                120, self._check_stealth_hover
+            )
+
+    def _stop_stealth_hover_watch(self):
+        if self._stealth_hover_job is not None:
+            try:
+                self.root.after_cancel(self._stealth_hover_job)
+            except tk.TclError:
+                pass
+            self._stealth_hover_job = None
+        self._stealth_hover_armed = False
+
+    def _check_stealth_hover(self):
+        self._stealth_hover_job = None
+        if not self.panel_hidden or not self.stealth_mode:
+            return
+        if self.interaction_lock or self._dialogs_open():
+            self._stealth_hover_job = self.root.after(
+                200, self._check_stealth_hover
+            )
+            return
+
+        try:
+            pointer_x, pointer_y = self.root.winfo_pointerxy()
+        except tk.TclError:
+            return
+
+        if not self._stealth_hover_armed:
+            if pointer_x < self.screen_width - self.STEALTH_ARM_DISTANCE:
+                self._stealth_hover_armed = True
+
+        in_edge_zone = pointer_x >= self.screen_width - self.STEALTH_HOVER_EDGE
+        in_vertical_zone = (
+            self.current_y
+            <= pointer_y
+            <= self.current_y + self.window_height
+        )
+
+        if self._stealth_hover_armed and in_edge_zone and in_vertical_zone:
+            self.show_panel()
+            return
+
+        self._stealth_hover_job = self.root.after(
+            120, self._check_stealth_hover
+        )
 
     def hide_if_outside(self):
         self.hide_check_job = None
@@ -1093,11 +1424,11 @@ class ScreenAIApp:
         if self.settings_window is not None:
             try:
                 if self.settings_window.winfo_exists():
-                    self.settings_window.lift()
-                    self.settings_window.focus_force()
+                    self._close_settings()
                     return
             except tk.TclError:
                 pass
+            self.settings_window = None
 
         if self.hide_check_job is not None:
             self.root.after_cancel(self.hide_check_job)
@@ -1112,7 +1443,7 @@ class ScreenAIApp:
         window.configure(bg=DARK["bg"])
         window.resizable(False, False)
 
-        width, height = 390, 585
+        width, height = 390, 665
         x, y = self._dialog_position(width, height)
         window.geometry(f"{width}x{height}+{x}+{y}")
 
@@ -1216,6 +1547,47 @@ class ScreenAIApp:
         self._make_dark_label(
             content,
             "Виджет уезжает за край экрана и появляется при наведении мыши.",
+            font=self.font_small,
+            color=DARK["muted"],
+            wraplength=340,
+        ).pack(fill=tk.X, pady=(0, 12))
+
+        stealth_var = tk.BooleanVar(value=self.stealth_mode)
+
+        def on_stealth_mode():
+            self.stealth_mode = bool(stealth_var.get())
+            if self.panel_hidden:
+                self.current_x = self._hidden_x()
+                self._apply_geometry()
+                if self.stealth_mode:
+                    self._start_stealth_hover_watch()
+                else:
+                    self._stop_stealth_hover_watch()
+            self._schedule_config_save(
+                {"stealth_mode": self.stealth_mode}
+            )
+
+        stealth_check = tk.Checkbutton(
+            content,
+            text="Невидимый виджет (Стелс-режим)",
+            variable=stealth_var,
+            command=on_stealth_mode,
+            font=self.font_body,
+            bg=DARK["bg"],
+            fg=DARK["text"],
+            selectcolor=DARK["output_bg"],
+            activebackground=DARK["bg"],
+            activeforeground=DARK["text"],
+            highlightthickness=0,
+            bd=0,
+            anchor="w",
+            cursor="hand2",
+        )
+        stealth_check.pack(fill=tk.X)
+        self._make_dark_label(
+            content,
+            "Виджет полностью уходит за экран. Наведите мышь на правый край "
+            "на уровне виджета или нажмите Ctrl+Shift+S.",
             font=self.font_small,
             color=DARK["muted"],
             wraplength=340,
@@ -1351,7 +1723,7 @@ class ScreenAIApp:
         self.chat_messages_frame = None
         self.chat_entry = None
         self.chat_send_button = None
-        self.chat_history_var = None
+        self.chat_history_buttons = {}
         self.chat_history_label = None
         self.chat_sending = False
 
@@ -1359,11 +1731,11 @@ class ScreenAIApp:
         if self.chat_window is not None:
             try:
                 if self.chat_window.winfo_exists():
-                    self.chat_window.lift()
-                    self.chat_window.focus_force()
+                    self._close_chat()
                     return
             except tk.TclError:
                 pass
+            self.chat_window = None
 
         window = tk.Toplevel(self.root)
         self.chat_window = window
@@ -1454,6 +1826,12 @@ class ScreenAIApp:
 
         window.bind("<MouseWheel>", on_mousewheel)
 
+        history_row, self.chat_history_buttons, self.chat_history_label = (
+            self._build_history_row(window, dark=True)
+        )
+        history_row.pack(fill=tk.X, padx=10, pady=(0, 4))
+        self._refresh_history_buttons()
+
         input_frame = tk.Frame(window, bg=DARK["bg"])
         input_frame.pack(fill=tk.X, padx=10, pady=(8, 4))
 
@@ -1480,60 +1858,35 @@ class ScreenAIApp:
 
         entry.bind("<Return>", self.send_chat)
 
-        history_frame = tk.Frame(window, bg=DARK["bg"])
-        history_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
-
-        history_label = tk.Label(
-            history_frame,
-            text=f"Использовать историю ({self.chat_history_limit} сообщений)",
-            font=self.font_small,
-            bg=DARK["bg"],
-            fg=DARK["muted"],
-            anchor="w",
-        )
-        history_label.pack(fill=tk.X)
-
-        history_var = tk.IntVar(value=self.chat_history_limit)
-
-        def on_history_changed(value):
-            limit = self._clamp(int(round(float(value))), 0, 10)
-            self.chat_history_limit = limit
-            history_label.config(
-                text=f"Использовать историю ({limit} сообщений)"
-            )
-            self._schedule_config_save({"chat_history_limit": limit})
-
-        history_scale = tk.Scale(
-            history_frame,
-            from_=0,
-            to=10,
-            orient=tk.HORIZONTAL,
-            showvalue=False,
-            variable=history_var,
-            command=on_history_changed,
-            bg=DARK["bg"],
-            fg=DARK["text"],
-            troughcolor=DARK["output_bg"],
-            activebackground=DARK["accent"],
-            highlightthickness=0,
-            bd=0,
-            sliderrelief=tk.FLAT,
-            font=self.font_small,
-        )
-        history_scale.pack(fill=tk.X, pady=(2, 0))
-
         self.chat_canvas = canvas
         self.chat_messages_frame = messages_frame
         self.chat_entry = entry
         self.chat_send_button = send_button
-        self.chat_history_var = history_var
-        self.chat_history_label = history_label
+
+        for role, text in list(self.chat_history):
+            self._append_chat_message(role, text)
+        self._scroll_chat_bottom()
 
         self._make_draggable(window, titlebar, title)
         window.bind("<Escape>", lambda _e: self._close_chat())
 
         try:
             entry.focus_force()
+        except tk.TclError:
+            pass
+
+    def _add_history_message(self, role, text):
+        self.chat_history.append((role, text))
+
+        if self.chat_window is None or self.chat_messages_frame is None:
+            return
+
+        try:
+            if (
+                self.chat_window.winfo_exists()
+                and self.chat_messages_frame.winfo_exists()
+            ):
+                self._append_chat_message(role, text)
         except tk.TclError:
             pass
 
@@ -1544,12 +1897,13 @@ class ScreenAIApp:
             return None
 
         is_user = role == "user"
+        is_analysis = is_user and text.startswith(("Анализ экрана", "Анализ области"))
         block = tk.Frame(self.chat_messages_frame, bg=DARK["output_bg"])
         block.pack(fill=tk.X, padx=8, pady=5)
 
         role_label = tk.Label(
             block,
-            text="Вы" if is_user else "GigaChat",
+            text=("Анализ" if is_analysis else "Вы") if is_user else "GigaChat",
             font=self.font_small,
             bg=DARK["output_bg"],
             fg=DARK["muted"],
@@ -1612,16 +1966,17 @@ class ScreenAIApp:
 
     def _update_chat_message(self, message, text):
         if not message:
-            return
+            return False
         try:
             label = message["label"]
             if not label.winfo_exists():
-                return
+                return False
             if text.startswith("Ошибка"):
                 label.config(fg="#FF6B6B")
             label.config(text=text)
+            return True
         except (tk.TclError, KeyError):
-            pass
+            return False
 
     def _scroll_chat_bottom(self):
         if self.chat_canvas is None:
@@ -1659,8 +2014,7 @@ class ScreenAIApp:
         limit = self.chat_history_limit
         past = list(self.chat_history[-limit:]) if limit > 0 else []
 
-        self._append_chat_message("user", question)
-        self.chat_history.append(("user", question))
+        self._add_history_message("user", question)
         placeholder = self._append_chat_message("assistant", "Думаю...")
 
         mode = self.mode
@@ -1672,17 +2026,27 @@ class ScreenAIApp:
                 answer = f"Ошибка: {e}"
 
             def done():
-                if self.chat_window is None:
-                    return
-                try:
-                    if not self.chat_window.winfo_exists():
-                        return
-                except tk.TclError:
-                    return
+                rendered = self._update_chat_message(placeholder, answer)
 
-                self._update_chat_message(placeholder, answer)
                 if not answer.startswith("Ошибка"):
                     self.chat_history.append(("assistant", answer))
+
+                if not rendered:
+                    try:
+                        if (
+                            self.chat_window is not None
+                            and self.chat_window.winfo_exists()
+                            and self.chat_messages_frame is not None
+                            and self.chat_messages_frame.winfo_exists()
+                        ):
+                            self._append_chat_message("assistant", answer)
+                    except tk.TclError:
+                        pass
+
+                self._set_answer(answer)
+                self.status_label.config(
+                    text="Ошибка" if answer.startswith("Ошибка") else "Готово"
+                )
 
                 self.chat_sending = False
                 try:
@@ -1702,10 +2066,136 @@ class ScreenAIApp:
         return "break"
 
     # ------------------------------------------------------------------
+    # Горячая клавиша возврата виджета
+    # ------------------------------------------------------------------
+
+    def _setup_hotkey(self):
+        try:
+            import keyboard
+        except Exception:
+            keyboard = None
+
+        if keyboard is not None:
+            try:
+                self._hotkey_handle = keyboard.add_hotkey(
+                    "ctrl+shift+s", self._hotkey_callback
+                )
+                self._hotkey_backend = "keyboard"
+                return
+            except Exception as e:
+                print(f"Не удалось зарегистрировать клавишу через keyboard: {e}")
+
+        try:
+            from pynput import keyboard as pynput_keyboard
+        except Exception:
+            pynput_keyboard = None
+
+        if pynput_keyboard is not None:
+            try:
+                listener = pynput_keyboard.GlobalHotKeys(
+                    {"<ctrl>+<shift>+s": self._hotkey_callback}
+                )
+                listener.start()
+                self._hotkey_listener = listener
+                self._hotkey_backend = "pynput"
+                return
+            except Exception as e:
+                print(f"Не удалось зарегистрировать клавишу через pynput: {e}")
+
+        self._setup_winapi_hotkey()
+
+    def _setup_winapi_hotkey(self):
+        try:
+            import ctypes
+            from ctypes import wintypes
+        except Exception as e:
+            print(f"Не удалось подключить WinAPI для горячей клавиши: {e}")
+            return
+
+        def run():
+            try:
+                user32 = ctypes.windll.user32
+                hotkey_id = 1
+                mod_control = 0x0002
+                mod_shift = 0x0004
+                vk_s = 0x53
+
+                if not user32.RegisterHotKey(
+                    None, hotkey_id, mod_control | mod_shift, vk_s
+                ):
+                    print(
+                        "Не удалось зарегистрировать горячую клавишу Ctrl+Shift+S"
+                    )
+                    return
+
+                self._hotkey_thread_id = (
+                    ctypes.windll.kernel32.GetCurrentThreadId()
+                )
+                msg = wintypes.MSG()
+
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == 0x0312:
+                        self._hotkey_callback()
+
+                user32.UnregisterHotKey(None, hotkey_id)
+            except Exception as e:
+                print(f"Ошибка горячей клавиши: {e}")
+
+        threading.Thread(target=run, daemon=True).start()
+        self._hotkey_backend = "winapi"
+
+    def _hotkey_callback(self):
+        try:
+            self.root.after(0, self._restore_from_hotkey)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _restore_from_hotkey(self):
+        if self.panel_hidden:
+            self.show_panel()
+            return
+
+        try:
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+    def _cleanup_hotkey(self):
+        backend = self._hotkey_backend
+        if backend == "keyboard":
+            try:
+                import keyboard
+
+                keyboard.remove_hotkey(self._hotkey_handle)
+            except Exception:
+                pass
+        elif backend == "pynput":
+            try:
+                self._hotkey_listener.stop()
+            except Exception:
+                pass
+        elif backend == "winapi":
+            try:
+                import ctypes
+
+                if self._hotkey_thread_id:
+                    ctypes.windll.user32.PostThreadMessageW(
+                        self._hotkey_thread_id, 0x0012, 0, 0
+                    )
+            except Exception:
+                pass
+
+        self._hotkey_backend = None
+
+    # ------------------------------------------------------------------
     # Завершение работы
     # ------------------------------------------------------------------
 
     def on_closing(self):
+        self._cleanup_hotkey()
+        self._stop_stealth_hover_watch()
+
         if self._save_job is not None:
             try:
                 self.root.after_cancel(self._save_job)
